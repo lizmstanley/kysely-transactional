@@ -1,0 +1,12 @@
+{
+  "name": "kysely-transactional",
+  "version": "0.0.1",
+  "private": false,
+  "description": "Spring-style declarative transaction boundaries for Kysely using AsyncLocalStorage",
+  "license": "MIT",
+  "main": "index.js",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lizmstanley/kysely-transactional"
+  }
+}
