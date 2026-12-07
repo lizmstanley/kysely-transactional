@@ -3,6 +3,7 @@ import { setImmediate as nextMacrotask } from 'node:timers/promises';
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, inject, it, onTestFinished, vi } from 'vitest';
 import {
+    ConcurrentNestedTransactionError,
     createTransactionManager,
     TransactionNotAllowedError,
     TransactionNotOpenError,
@@ -38,6 +39,14 @@ describe('createTransactionManager', () => {
         const row = result.rows[0];
         if (row === undefined) throw new Error('test: pg_backend_pid returned no row');
         return row.pid;
+    }
+
+    function gatedExecutor(): { release: () => void; executor: () => Promise<Kysely<Database>> } {
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        return { release, executor: () => gate.then(() => getExecutor()) };
     }
 
     beforeAll(async () => {
@@ -167,14 +176,6 @@ describe('createTransactionManager', () => {
                 }),
             ).rejects.toBe(error);
         });
-
-        function gatedExecutor(): { release: () => void; executor: () => Promise<Kysely<Database>> } {
-            let release: () => void = () => undefined;
-            const gate = new Promise<void>((resolve) => {
-                release = resolve;
-            });
-            return { release, executor: () => gate.then(() => getExecutor()) };
-        }
 
         it('treats work the function left running as outside the transaction once it commits', async () => {
             const { release, executor } = gatedExecutor();
@@ -355,6 +356,248 @@ describe('createTransactionManager', () => {
                 }),
             ).rejects.toBeInstanceOf(TransactionNotAllowedError);
             expect(fn).not.toHaveBeenCalled();
+            expect(await itemNames()).toEqual([]);
+        });
+    });
+
+    describe('NESTED', () => {
+        const nested = <T>(fn: () => Promise<T>): Promise<T> => transactional(fn, { propagation: 'NESTED' });
+
+        it('opens a transaction when none is open, which rolls back on a throw', async () => {
+            const error = new Error('boom');
+            let executor: Kysely<Database> | undefined;
+
+            await expect(
+                nested(async () => {
+                    executor = getExecutor();
+                    await insertItem('a');
+                    throw error;
+                }),
+            ).rejects.toBe(error);
+
+            expect(executor).not.toBe(db);
+            expect(await itemNames()).toEqual([]);
+        });
+
+        it('rolls back only its own work on a throw, and the outer transaction commits the rest', async () => {
+            const error = new Error('inner');
+
+            await transactional(async () => {
+                await insertItem('before');
+                await expect(
+                    nested(async () => {
+                        await insertItem('inner');
+                        throw error;
+                    }),
+                ).rejects.toBe(error);
+                await insertItem('after');
+            });
+
+            expect(await itemNames()).toEqual(['before', 'after']);
+        });
+
+        it('keeps the outer transaction usable after the database aborts the nested work', async () => {
+            await transactional(async () => {
+                await expect(nested(() => sql`select 1 / 0`.execute(getExecutor()))).rejects.toMatchObject({
+                    code: '22012',
+                });
+                await insertItem('after');
+            });
+
+            expect(await itemNames()).toEqual(['after']);
+        });
+
+        it('releases on return, so its work commits or rolls back with the outer transaction', async () => {
+            const error = new Error('outer');
+
+            await transactional(async () => {
+                await nested(() => insertItem('committed'));
+            });
+            await expect(
+                transactional(async () => {
+                    await nested(() => insertItem('rolled back'));
+                    throw error;
+                }),
+            ).rejects.toBe(error);
+
+            expect(await itemNames()).toEqual(['committed']);
+        });
+
+        it('opens its own savepoint inside another nested boundary', async () => {
+            const error = new Error('innermost');
+
+            await transactional(async () => {
+                await nested(async () => {
+                    await insertItem('inner');
+                    await expect(
+                        nested(async () => {
+                            await insertItem('innermost');
+                            throw error;
+                        }),
+                    ).rejects.toBe(error);
+                    await insertItem('inner after');
+                });
+            });
+
+            expect(await itemNames()).toEqual(['inner', 'inner after']);
+        });
+
+        it('runs sibling boundaries one after another, each rolling back on its own', async () => {
+            const error = new Error('first');
+
+            await transactional(async () => {
+                await expect(
+                    nested(async () => {
+                        await insertItem('first');
+                        throw error;
+                    }),
+                ).rejects.toBe(error);
+                await nested(() => insertItem('second'));
+                await nested(() => insertItem('third'));
+            });
+
+            expect(await itemNames()).toEqual(['second', 'third']);
+        });
+
+        it('refuses a sibling started while another is running, and the running one still commits', async () => {
+            const second = vi.fn(() => insertItem('second'));
+
+            const results = await transactional(() =>
+                Promise.allSettled([nested(() => insertItem('first')), nested(second)]),
+            );
+
+            expect(results[0].status).toBe('fulfilled');
+            expect(results[1]).toMatchObject({
+                status: 'rejected',
+                reason: expect.any(ConcurrentNestedTransactionError) as unknown,
+            });
+            expect(second).not.toHaveBeenCalled();
+            expect(await itemNames()).toEqual(['first']);
+        });
+
+        it('refuses a sibling that starts after an await while another is still running', async () => {
+            const { release, executor } = gatedExecutor();
+            const second = vi.fn(() => insertItem('second'));
+
+            const results = await transactional(() =>
+                Promise.allSettled([
+                    nested(async () => {
+                        await executor();
+                        await insertItem('first');
+                    }),
+                    nextMacrotask()
+                        .then(() => nested(second))
+                        .finally(release),
+                ]),
+            );
+
+            expect(results[1]).toMatchObject({
+                status: 'rejected',
+                reason: expect.any(ConcurrentNestedTransactionError) as unknown,
+            });
+            expect(second).not.toHaveBeenCalled();
+            expect(await itemNames()).toEqual(['first']);
+        });
+
+        it('runs after-commit work from a released boundary and drops it from a rolled-back one', async () => {
+            const ran: string[] = [];
+
+            await transactional(async () => {
+                await nested(() => {
+                    afterCommit(() => {
+                        ran.push('released');
+                    });
+                    return Promise.resolve();
+                });
+                await nested(() => {
+                    afterCommit(() => {
+                        ran.push('rolled back');
+                    });
+                    return Promise.reject(new Error('inner'));
+                }).catch(() => undefined);
+            });
+            await nextMacrotask();
+
+            expect(ran).toEqual(['released']);
+        });
+
+        it('drops after-commit work from a released boundary when an enclosing one rolls back', async () => {
+            const work = vi.fn();
+
+            await transactional(async () => {
+                await nested(async () => {
+                    await nested(() => {
+                        afterCommit(work);
+                        return Promise.resolve();
+                    });
+                    throw new Error('outer nested');
+                }).catch(() => undefined);
+            });
+            await nextMacrotask();
+
+            expect(work).not.toHaveBeenCalled();
+        });
+
+        it('runs after-commit work scheduled by work a boundary left running after it released', async () => {
+            const { release, executor } = gatedExecutor();
+            const work = vi.fn();
+            let detached: Promise<void> | undefined;
+
+            await transactional(async () => {
+                await nested(() => {
+                    detached = executor().then(() => {
+                        afterCommit(work);
+                    });
+                    return Promise.resolve();
+                });
+                release();
+                await detached;
+            });
+            await nextMacrotask();
+
+            expect(work).toHaveBeenCalledOnce();
+        });
+
+        it('drops after-commit work scheduled by leftover work when the enclosing boundary rolls back', async () => {
+            const { release, executor } = gatedExecutor();
+            const work = vi.fn();
+            let detached: Promise<void> | undefined;
+
+            await transactional(async () => {
+                await nested(async () => {
+                    await nested(() => {
+                        detached = executor().then(() => {
+                            afterCommit(work);
+                        });
+                        return Promise.resolve();
+                    });
+                    release();
+                    await detached;
+                    throw new Error('outer nested');
+                }).catch(() => undefined);
+            });
+            await nextMacrotask();
+
+            expect(work).not.toHaveBeenCalled();
+        });
+
+        it('fails and rolls back a boundary that returns while a child it started is still running', async () => {
+            const { release, executor } = gatedExecutor();
+            let child: Promise<unknown> | undefined;
+
+            const outcome = transactional(async () => {
+                await insertItem('outer');
+                const parent = nested(async () => {
+                    await insertItem('parent');
+                    child = nested(executor);
+                    return Promise.resolve();
+                });
+                await expect(parent).rejects.toBeInstanceOf(ConcurrentNestedTransactionError);
+                release();
+                await child?.catch(() => undefined);
+            });
+
+            await expect(outcome).rejects.toBeInstanceOf(AbortedTransactionError);
             expect(await itemNames()).toEqual([]);
         });
     });

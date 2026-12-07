@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ControlledTransaction, Kysely, Transaction } from 'kysely';
 import {
+    ConcurrentNestedTransactionError,
     TransactionNotAllowedError,
     TransactionNotOpenError,
     TransactionRequiredError,
@@ -13,8 +14,13 @@ import {
  *   The outer transaction keeps its connection meanwhile, so a full pool with no connection timeout waits forever.
  * - `MANDATORY`: join the open transaction, or throw {@link TransactionRequiredError}.
  * - `NEVER`: run without a transaction, or throw {@link TransactionNotAllowedError} inside one.
+ * - `NESTED`: inside an open transaction, run under a savepoint: a throw rolls back to it and rethrows,
+ *   leaving the outer transaction open; a return releases it. With no open transaction, act as `REQUIRED`.
+ *   Nested boundaries on one transaction must not overlap except by nesting: one started while a
+ *   sibling's is still running, or one that returns while a child it started is still running, throws
+ *   {@link ConcurrentNestedTransactionError}.
  */
-export type Propagation = 'REQUIRED' | 'REQUIRES_NEW' | 'MANDATORY' | 'NEVER';
+export type Propagation = 'REQUIRED' | 'REQUIRES_NEW' | 'MANDATORY' | 'NEVER' | 'NESTED';
 
 /**
  * Runs once when a boundary opens a transaction, before the boundary's function, for setup such as
@@ -50,6 +56,7 @@ export interface TransactionManager<DB, Context = undefined> {
      * @returns what `fn` resolves to.
      * @throws {TransactionRequiredError} for `MANDATORY` with no open transaction.
      * @throws {TransactionNotAllowedError} for `NEVER` inside an open transaction.
+     * @throws {ConcurrentNestedTransactionError} for `NESTED` boundaries that overlap without nesting.
      */
     transactional: <T>(fn: () => Promise<T>, options?: TransactionalOptions<DB, Context>) => Promise<T>;
 
@@ -65,7 +72,8 @@ export interface TransactionManager<DB, Context = undefined> {
     /**
      * Schedules `work` to run once the open transaction commits: after the boundary that opened it
      * resolves, in registration order, one at a time, outside any transaction. Never runs if the
-     * transaction rolls back. Errors go to `onAfterCommitError` and the next work still runs.
+     * transaction, or a nested boundary it was scheduled under, rolls back. Errors go to
+     * `onAfterCommitError` and the next work still runs.
      * @throws {TransactionNotOpenError} when no transaction is open.
      */
     afterCommit: (work: AfterCommitWork) => void;
@@ -79,7 +87,7 @@ export function createTransactionManager<DB, Context = undefined>(
     db: Kysely<DB>,
     managerOptions: TransactionManagerOptions<DB, Context> = {},
 ): TransactionManager<DB, Context> {
-    const storage = new AsyncLocalStorage<TransactionState<DB>>();
+    const storage = new AsyncLocalStorage<TransactionContext<DB>>();
     const reportAfterCommitError =
         managerOptions.onAfterCommitError ??
         ((error: unknown) => {
@@ -87,9 +95,9 @@ export function createTransactionManager<DB, Context = undefined>(
         });
 
     // Work that fn starts without awaiting keeps this context after the transaction ends.
-    function openState(): TransactionState<DB> | undefined {
-        const state = storage.getStore();
-        return state?.isOpen ? state : undefined;
+    function openContext(): TransactionContext<DB> | undefined {
+        const context = storage.getStore();
+        return context?.state.isOpen ? context : undefined;
     }
 
     async function runInNewTransaction<T>(
@@ -99,10 +107,10 @@ export function createTransactionManager<DB, Context = undefined>(
         const onBegin = options.onBegin ?? managerOptions.onBegin;
         // Started from the root instance: Kysely's Transaction.startTransaction() is unsupported.
         const trx = await db.startTransaction().execute();
-        const state: TransactionState<DB> = { trx, isOpen: true, afterCommitWork: [] };
+        const state: TransactionState<DB> = { trx, isOpen: true, afterCommitWork: [], savepoints: [] };
         let result: T;
         try {
-            result = await storage.run(state, async () => {
+            result = await storage.run({ state, savepoint: undefined }, async () => {
                 await onBegin?.(trx, options.context);
                 return fn();
             });
@@ -120,6 +128,47 @@ export function createTransactionManager<DB, Context = undefined>(
             throw error;
         }
         scheduleAfterCommit(state.afterCommitWork);
+        return result;
+    }
+
+    async function runInSavepoint<T>(fn: () => Promise<T>, context: TransactionContext<DB>): Promise<T> {
+        const { state } = context;
+        // Checked and pushed before the first await, so a sibling started in the same tick sees this savepoint.
+        if (state.savepoints.at(-1) !== context.savepoint) throw new ConcurrentNestedTransactionError();
+        const savepoint: Savepoint = {
+            name: `kysely_transactional_${String(state.savepoints.length + 1)}`,
+            afterCommitWork: [],
+            parent: context.savepoint,
+            isOpen: true,
+        };
+        state.savepoints.push(savepoint);
+        try {
+            await state.trx.savepoint(savepoint.name).execute();
+            const result = await runUnderSavepoint(fn, state, savepoint);
+            afterCommitScope(savepoint.parent, state).afterCommitWork.push(...savepoint.afterCommitWork);
+            return result;
+        } finally {
+            savepoint.isOpen = false;
+            state.savepoints.splice(state.savepoints.indexOf(savepoint), 1);
+        }
+    }
+
+    async function runUnderSavepoint<T>(
+        fn: () => Promise<T>,
+        state: TransactionState<DB>,
+        savepoint: Savepoint,
+    ): Promise<T> {
+        const { trx } = state;
+        let result: T;
+        try {
+            result = await storage.run({ state, savepoint }, fn);
+            // Releasing would also release the savepoint of a child boundary fn left running.
+            if (state.savepoints.at(-1) !== savepoint) throw new ConcurrentNestedTransactionError();
+        } catch (error) {
+            await rollbackToSavepointKeepingError(trx, savepoint.name);
+            throw error;
+        }
+        await trx.releaseSavepoint(savepoint.name).execute();
         return result;
     }
 
@@ -152,7 +201,8 @@ export function createTransactionManager<DB, Context = undefined>(
 
     async function transactional<T>(fn: () => Promise<T>, options: TransactionalOptions<DB, Context> = {}): Promise<T> {
         const propagation = options.propagation ?? 'REQUIRED';
-        const isInTransaction = openState() !== undefined;
+        const context = openContext();
+        const isInTransaction = context !== undefined;
         switch (propagation) {
             case 'REQUIRED':
                 return isInTransaction ? fn() : runInNewTransaction(fn, options);
@@ -164,6 +214,8 @@ export function createTransactionManager<DB, Context = undefined>(
             case 'NEVER':
                 if (isInTransaction) throw new TransactionNotAllowedError();
                 return fn();
+            case 'NESTED':
+                return isInTransaction ? runInSavepoint(fn, context) : runInNewTransaction(fn, options);
             default: {
                 const unknownPropagation: never = propagation;
                 throw new UnknownPropagationError(unknownPropagation);
@@ -180,15 +232,15 @@ export function createTransactionManager<DB, Context = undefined>(
     }
 
     function afterCommit(work: AfterCommitWork): void {
-        const state = openState();
-        if (state === undefined) throw new TransactionNotOpenError();
-        state.afterCommitWork.push(work);
+        const context = openContext();
+        if (context === undefined) throw new TransactionNotOpenError();
+        afterCommitScope(context.savepoint, context.state).afterCommitWork.push(work);
     }
 
     return {
         transactional,
         Transactional,
-        getExecutor: () => openState()?.trx ?? db,
+        getExecutor: () => openContext()?.state.trx ?? db,
         afterCommit,
     };
 }
@@ -204,16 +256,56 @@ export type TransactionalMethodDecorator = <This, M extends AsyncMethod<This>>(
 ) => M;
 
 interface TransactionState<DB> {
-    readonly trx: ControlledTransaction<DB>;
+    // Kysely tracks savepoint names in the transaction's type; these names are generated at run time.
+    readonly trx: ControlledTransaction<DB, string[]>;
     readonly afterCommitWork: AfterCommitWork[];
+    /** Savepoints of the nested boundaries still running, innermost last. */
+    readonly savepoints: Savepoint[];
     isOpen: boolean;
+}
+
+interface Savepoint {
+    readonly name: string;
+    /** Moves to the enclosing scope on release; dropped on rollback. */
+    readonly afterCommitWork: AfterCommitWork[];
+    readonly parent: Savepoint | undefined;
+    isOpen: boolean;
+}
+
+// Work that a boundary left running after it ended writes through the nearest enclosing scope still open.
+function afterCommitScope<DB>(
+    savepoint: Savepoint | undefined,
+    state: TransactionState<DB>,
+): { readonly afterCommitWork: AfterCommitWork[] } {
+    let scope = savepoint;
+    while (scope !== undefined && !scope.isOpen) scope = scope.parent;
+    return scope ?? state;
+}
+
+interface TransactionContext<DB> {
+    readonly state: TransactionState<DB>;
+    /** The nested boundary this async context runs under, if any. */
+    readonly savepoint: Savepoint | undefined;
 }
 
 // The caller needs the error that ended the unit of work. Kysely releases the connection even when
 // rollback fails, so a rollback failure leaves nothing for the caller to clean up.
-async function rollbackKeepingError<DB>(trx: ControlledTransaction<DB>): Promise<void> {
+async function rollbackKeepingError<DB>(trx: ControlledTransaction<DB, string[]>): Promise<void> {
     try {
         await trx.rollback().execute();
+    } catch {
+        return;
+    }
+}
+
+// Released after the rollback so a later sibling's savepoint of the same name does not stack on it.
+async function rollbackToSavepointKeepingError<DB>(
+    trx: ControlledTransaction<DB, string[]>,
+    name: string,
+): Promise<void> {
+    try {
+        await trx.rollbackToSavepoint(name).execute();
+        await trx.releaseSavepoint(name).execute();
     } catch {
         return;
     }

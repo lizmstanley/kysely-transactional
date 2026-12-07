@@ -31,3 +31,11 @@ export class UnknownPropagationError extends Error {
         this.propagation = propagation;
     }
 }
+
+export class ConcurrentNestedTransactionError extends Error {
+    override name = 'ConcurrentNestedTransactionError';
+
+    constructor() {
+        super('kysely-transactional: NESTED boundaries on one transaction must nest, not overlap');
+    }
+}

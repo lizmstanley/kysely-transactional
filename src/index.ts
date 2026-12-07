@@ -1,4 +1,5 @@
 export {
+    ConcurrentNestedTransactionError,
     TransactionNotAllowedError,
     TransactionNotOpenError,
     TransactionRequiredError,
