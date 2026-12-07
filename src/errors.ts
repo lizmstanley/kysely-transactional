@@ -14,6 +14,14 @@ export class TransactionNotAllowedError extends Error {
     }
 }
 
+export class TransactionNotOpenError extends Error {
+    override name = 'TransactionNotOpenError';
+
+    constructor() {
+        super('kysely-transactional: afterCommit requires an open transaction');
+    }
+}
+
 export class UnknownPropagationError extends Error {
     override name = 'UnknownPropagationError';
     readonly propagation: unknown;
