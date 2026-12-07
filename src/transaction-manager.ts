@@ -9,6 +9,7 @@ import {
     TransactionSettingsConflictError,
     UnknownPropagationError,
 } from './errors.js';
+import { guardNeverInTransaction } from './never-in-transaction.js';
 
 /**
  * - `REQUIRED`: join the open transaction, or open one.
@@ -113,6 +114,19 @@ export interface TransactionManager<DB, Context = undefined> {
      * @throws {TransactionNotOpenError} when no transaction is open.
      */
     afterCommit: (work: AfterCommitWork) => void;
+
+    /**
+     * Wraps a client that calls other services, so a remote call cannot hold this manager's
+     * connection and locks while it waits. Calling the wrapper, or a method read from it, throws
+     * inside this manager's open transaction and passes through unchanged outside one. Methods every
+     * object or function inherits, such as `toString`, pass through, and so does `constructor`.
+     * Not covered: nested objects, a client an async method resolves to (wrap it again), and a frozen
+     * object's own methods, which throw a `TypeError` when read.
+     * @returns a proxy of `target` with the same type.
+     * @throws {TransactionNotAllowedError} from each guarded call inside an open transaction, with
+     * `call` naming the function or method.
+     */
+    neverInTransaction: <T extends object>(target: T) => T;
 }
 
 /**
@@ -314,6 +328,7 @@ export function createTransactionManager<DB, Context = undefined>(
         Transactional,
         getExecutor: () => openContext()?.state.trx ?? db,
         afterCommit,
+        neverInTransaction: (target) => guardNeverInTransaction(target, () => openContext() !== undefined),
     };
 }
 

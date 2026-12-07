@@ -8,9 +8,12 @@ export class TransactionRequiredError extends Error {
 
 export class TransactionNotAllowedError extends Error {
     override name = 'TransactionNotAllowedError';
+    /** The wrapped function or method that refused to run; `undefined` for a `NEVER` boundary. */
+    readonly call: string | undefined;
 
-    constructor() {
+    constructor(call?: string) {
         super('kysely-transactional: NEVER propagation refuses to run inside an open transaction');
+        this.call = call;
     }
 }
 

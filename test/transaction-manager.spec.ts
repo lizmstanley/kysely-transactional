@@ -23,7 +23,7 @@ function createDb(pool: pg.Pool): Kysely<Database> {
 describe('createTransactionManager', () => {
     const pool = new pg.Pool({ connectionString: inject('postgresConnectionUri') });
     const db = createDb(pool);
-    const { transactional, getExecutor, afterCommit } = createTransactionManager(db);
+    const { transactional, getExecutor, afterCommit, neverInTransaction } = createTransactionManager(db);
 
     async function insertItem(name: string): Promise<void> {
         await getExecutor().insertInto('propagation_items').values({ name }).execute();
@@ -847,6 +847,124 @@ describe('createTransactionManager', () => {
             expect(() => {
                 afterCommit(() => undefined);
             }).toThrow(TransactionNotOpenError);
+        });
+    });
+
+    describe('neverInTransaction', () => {
+        class RemoteClient {
+            readonly #baseUrl = 'https://remote.test';
+
+            fetchUser(id: number): Promise<string> {
+                return Promise.resolve(`${this.#baseUrl}/users/${String(id)}`);
+            }
+
+            withRetries(): this {
+                return this;
+            }
+        }
+
+        async function expectRefused(call: () => unknown, callName: string): Promise<void> {
+            await transactional(async () => {
+                expect(call).toThrow(expect.objectContaining({ name: 'TransactionNotAllowedError', call: callName }));
+                expect(call).toThrow(TransactionNotAllowedError);
+                await insertItem('outer');
+            });
+        }
+
+        it('passes arguments, this, and the result through for a wrapped function outside a transaction', () => {
+            const receiver = { factor: 3 };
+            const wrapped = neverInTransaction(function scale(this: typeof receiver, value: number): number {
+                return value * this.factor;
+            });
+
+            expect(wrapped.call(receiver, 2)).toBe(6);
+        });
+
+        it('throws without calling a wrapped function inside a transaction, naming the function', async () => {
+            const sendEmail = vi.fn(() => 'sent');
+            const wrapped = neverInTransaction(Object.defineProperty(sendEmail, 'name', { value: 'sendEmail' }));
+
+            await expectRefused(() => wrapped(), 'sendEmail');
+            expect(sendEmail).not.toHaveBeenCalled();
+            expect(await itemNames()).toEqual(['outer']);
+        });
+
+        it('passes a wrapped method through to the unwrapped object outside a transaction', async () => {
+            const client = neverInTransaction(new RemoteClient());
+
+            expect(await client.fetchUser(7)).toBe('https://remote.test/users/7');
+        });
+
+        it('passes an explicit this through to a wrapped method outside a transaction', () => {
+            const client = neverInTransaction({
+                name: 'wrapped',
+                label(this: { name: string }) {
+                    return this.name;
+                },
+            });
+
+            expect(client.label.call({ name: 'other' })).toBe('other');
+        });
+
+        it('keeps the guard on a client that a wrapped method returns as itself', async () => {
+            const client = neverInTransaction(new RemoteClient()).withRetries();
+
+            await expectRefused(() => client.fetchUser(7), 'RemoteClient.fetchUser');
+        });
+
+        it('throws without calling a wrapped method inside a transaction, naming the class and method', async () => {
+            const fetchUser = vi.spyOn(RemoteClient.prototype, 'fetchUser');
+            onTestFinished(() => {
+                fetchUser.mockRestore();
+            });
+            const client = neverInTransaction(new RemoteClient());
+
+            await expectRefused(() => client.fetchUser(7), 'RemoteClient.fetchUser');
+            expect(fetchUser).not.toHaveBeenCalled();
+        });
+
+        it('names a plain object method by its key', async () => {
+            const client = neverInTransaction({ publish: () => 'published' });
+
+            expect(client.publish()).toBe('published');
+            await expectRefused(() => client.publish(), 'publish');
+        });
+
+        it('guards both the call and the methods of a callable client', async () => {
+            const request = Object.assign(
+                function request(): string {
+                    return 'request';
+                },
+                { get: (): string => 'get' },
+            );
+            const client = neverInTransaction(request);
+
+            await expectRefused(() => client(), 'request');
+            await expectRefused(() => client.get(), 'request.get');
+        });
+
+        it('lets inherited built-in methods and non-function properties through inside a transaction', async () => {
+            const client = neverInTransaction({ region: 'us-east-1', send: () => 'sent' });
+            const classClient = neverInTransaction(new RemoteClient());
+
+            const seen = await transactional(() =>
+                Promise.resolve([client.region, client.valueOf() === client, classClient.constructor === RemoteClient]),
+            );
+
+            expect(seen).toEqual(['us-east-1', true, true]);
+        });
+
+        it('ignores a transaction opened by another manager', async () => {
+            const otherPool = new pg.Pool({ connectionString: inject('postgresConnectionUri') });
+            const otherDb = createDb(otherPool);
+            const other = createTransactionManager(otherDb);
+            const client = neverInTransaction({ publish: () => 'published' });
+
+            try {
+                expect(await other.transactional(() => Promise.resolve(client.publish()))).toBe('published');
+            } finally {
+                await otherDb.destroy();
+            }
         });
     });
 
