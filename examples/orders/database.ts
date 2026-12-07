@@ -1,4 +1,5 @@
-import { type Generated, Kysely, PostgresDialect, sql, type Transaction } from 'kysely';
+import { channel } from 'node:diagnostics_channel';
+import { type Generated, Kysely, type LogEvent, PostgresDialect, sql, type Transaction } from 'kysely';
 import pg from 'pg';
 // In an application: from 'kysely-transactional'.
 import { createTransactionManager } from '../../src/index.js';
@@ -32,13 +33,26 @@ export interface Database {
     };
 }
 
+const queries = channel('kysely-transactional:orders-example:query');
+
 export const db = new Kysely<Database>({
     dialect: new PostgresDialect({
         // Created on the first query, so importing this module opens no connection.
         pool: () =>
             Promise.resolve(new pg.Pool({ connectionString: databaseUrl(), max: 10, connectionTimeoutMillis: 5_000 })),
     }),
+    log: (event) => {
+        queries.publish(event);
+    },
 });
+
+/** Calls `listener` with each statement `db` sends or fails to send, transaction control statements included. */
+export function subscribeToQueries(listener: (event: LogEvent) => void): void {
+    // Only the log option above publishes to this channel.
+    queries.subscribe((message) => {
+        listener(message as LogEvent);
+    });
+}
 
 export const { transactional, Transactional, getExecutor, afterCommit, neverInTransaction } = createTransactionManager<
     Database,

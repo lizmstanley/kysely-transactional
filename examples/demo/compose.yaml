@@ -1,0 +1,25 @@
+name: kysely-transactional-demo
+
+services:
+    postgres:
+        image: postgres:17-alpine
+        environment:
+            POSTGRES_DB: orders_demo
+            POSTGRES_PASSWORD: demo
+        # Over TCP: the image's first-start setup runs a server that listens only on a socket.
+        healthcheck:
+            test: ['CMD', 'pg_isready', '--host', 'localhost', '--username', 'postgres', '--dbname', 'orders_demo']
+            interval: 1s
+            timeout: 5s
+            retries: 30
+        attach: false
+
+    demo:
+        build:
+            context: ../..
+            dockerfile: examples/demo/Dockerfile
+        environment:
+            DATABASE_URL: postgres://postgres:demo@postgres:5432/orders_demo
+        depends_on:
+            postgres:
+                condition: service_healthy
