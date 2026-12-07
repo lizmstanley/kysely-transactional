@@ -18,6 +18,7 @@ You mark a unit of work as transactional, and any code beneath it gets the open 
 - [Spring to kysely-transactional](#spring-to-kysely-transactional)
 - [Errors](#errors)
 - [Design decisions](#design-decisions)
+- [Why I built this](#why-i-built-this)
 - [Development](#development)
 - [Releasing](#releasing)
 
@@ -529,6 +530,12 @@ The choices behind the behavior above, with the issue each came from.
 
 - Dialects other than Postgres, including whether a failed `ROLLBACK TO SAVEPOINT` on MySQL could let failed nested work commit.
 - Compiling decorated classes with bundlers other than `tsc`.
+
+## Why I built this
+
+I'm Liz Stanley, a backend engineer. I spent 2006 to 2017 as an enterprise Java consultant building Spring and J2EE applications on Oracle for clients across media, retail, and defense. Later work added Spring Boot, Kotlin, and Micronaut.
+
+On the JVM, `@Transactional` was a given: declare the boundary, pick a propagation, and the framework finds the open transaction. Moving to TypeScript and Node, I found every Kysely codebase passing `trx` through every call, hand-rolling AsyncLocalStorage, or adopting NestJS just to get transactions. This library brings Spring's model to Kysely without a framework.
 
 ## Development
 
