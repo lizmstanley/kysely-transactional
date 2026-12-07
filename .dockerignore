@@ -1,0 +1,8 @@
+.git
+.claude
+.factory
+.idea
+node_modules
+dist
+test
+**/*.spec.ts

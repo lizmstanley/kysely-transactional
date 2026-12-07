@@ -412,6 +412,61 @@ await withTenant('tenant-a', listNotes); // only tenant-a's notes
 - Decorated methods join a transaction (`MANDATORY`, `NESTED`). Boundaries that open one use the function form, since the tenant is a per-call `context`.
 - The spec fakes only the outside payment and notification services. It creates its own database, `orders_example`, from [`schema.sql`](examples/orders/schema.sql).
 
+### Watch the order example run
+
+With only Docker installed (no Node or Postgres), this starts Postgres and a demo runner from [`examples/demo/`](examples/demo/), from the repo root:
+
+```sh
+docker compose -f examples/demo/compose.yaml up --build --no-log-prefix --exit-code-from demo
+```
+
+The runner walks through seven scenarios: a successful order, a declined payment, an audit record that survives a rollback, a coupon that rolls back to a savepoint, a read-only report, the payment guard refusing a call inside a transaction, and two concurrent orders for the last poster. For each one it prints every statement sent to Postgres, including `begin`, `savepoint`, `rollback to`, `commit`, and `rollback`, so you can see where each transaction starts and ends. Then it checks the database and the transaction statements against what the scenario should do. The command exits 0 when all seven pass, and CI runs it on every pull request. Trimmed, the savepoint scenario looks like this:
+
+```
+== 4. An optional step rolls back to a savepoint
+
+  begin
+  select set_config('lock_timeout', $1, true)  -- ["5000"]
+  insert into "orders" (...) values ($1, $2, $3, $4) returning "id"  -- ["shop","ada","pending",1200]
+  update "products" set "stock" = "stock" - $1 where "id" = $2 and "stock" >= $3  -- [1,"1",1]
+  savepoint "kysely_transactional_1"
+  update "coupons" set "remaining_uses" = "remaining_uses" - $1 where ...  -- [1,"shop","SAVE10",0]
+  insert into "coupon_redemptions" (...) values ($1, $2, $3, $4)  -- failed: error: duplicate key value violates unique constraint "coupon_redemptions_pkey"
+  rollback to "kysely_transactional_1"
+  release "kysely_transactional_1"
+  commit
+  payment service, outside any transaction: charge 1200 cents for order 4 -> approved
+  begin
+  update "orders" set "status" = $1, "payment_id" = $2 where "id" = $3  -- ["paid","pay-4","4"]
+  commit
+  => {"status":"paid","orderId":"4","totalCents":1200}
+  email service, after commit: confirmation sent for order 4
+
+PASS
+```
+
+And the two concurrent orders, with each statement tagged by customer. Statements print when they finish. Grace's stock update finished after Ada's commit, so it saw no poster left and matched no row.
+
+```
+  [ada] update "products" set "stock" = "stock" - $1 where "id" = $2 and "stock" >= $3  -- [1,"2",1]
+  [grace] insert into "orders" (...) values ($1, $2, $3, $4) returning "id"  -- ["shop","grace","pending",800]
+  [ada] commit
+  [ada] payment service, outside any transaction: charge 800 cents for order 6 -> approved
+  [ada] begin
+  [grace] update "products" set "stock" = "stock" - $1 where "id" = $2 and "stock" >= $3  -- [1,"2",1]
+  [ada] update "orders" set "status" = $1, "payment_id" = $2 where "id" = $3  -- ["paid","pay-6","6"]
+  [ada] commit
+  [ada] => {"status":"paid","orderId":"6","totalCents":800}
+  [grace] begin
+  [grace] insert into "audit_log" (...) values ($1, $2, $3, $4)  -- ["shop","order_refused","grace","poster"]
+  [grace] commit
+  [grace] rollback
+  [grace] => OutOfStockError: orders example: not enough stock
+```
+
+- The statements come from Kysely's `log` option, which also sees the transaction statements Kysely sends. [`database.ts`](examples/orders/database.ts) publishes each one on a [diagnostics channel](https://nodejs.org/api/diagnostics_channel.html), and the runner prints only those sent inside a scenario, so setup and checks stay out of the output.
+- Each run drops and recreates the schema, since `docker compose up` reuses the Postgres container from the last run. `docker compose -f examples/demo/compose.yaml down` removes the containers.
+
 ## Spring to kysely-transactional
 
 | Spring                                                                                | kysely-transactional                                                                                                                                          |
