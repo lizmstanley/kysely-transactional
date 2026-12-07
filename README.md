@@ -15,6 +15,7 @@ You mark a unit of work as transactional, and any code beneath it gets the open 
 - [Guards](#guards)
 - [Connections and pool sizing](#connections-and-pool-sizing)
 - [Row-level security example](#row-level-security-example)
+- [Order service example](#order-service-example)
 - [Spring to kysely-transactional](#spring-to-kysely-transactional)
 - [Errors](#errors)
 - [Design decisions](#design-decisions)
@@ -388,6 +389,28 @@ await withTenant('tenant-a', listNotes); // only tenant-a's notes
 - `set_config(..., true)` is transaction-local, so the tenant ends with the transaction and the pooled connection goes back clean. The spec checks this on a one-connection pool.
 - Each `REQUIRES_NEW` boundary opens its own transaction and runs the hook with its own `context`, so pass the tenant again there.
 
+## Order service example
+
+[`examples/orders/`](examples/orders/) is an order service on Postgres, built the way a production backend would build it. Placing an order reserves stock and records the order in one transaction, charges payment through a client that calls an outside service, then confirms the order or releases its stock in a second transaction. [`orders.spec.ts`](examples/orders/orders.spec.ts) runs every scenario through the service's public methods and checks the database afterward. It runs with `npm test`.
+
+| Scenario                                                                                                                                           | Feature                                                                                  | Where                                                  |
+| -------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| An order whose second item is out of stock leaves no order, line, or stock change                                                                  | `REQUIRED`: writes that belong together commit or roll back together                     | [`order-service.ts`](examples/orders/order-service.ts) |
+| The refused order's audit record stays after that rollback                                                                                         | `REQUIRES_NEW`                                                                           | [`audit-log.ts`](examples/orders/audit-log.ts)         |
+| A coupon the customer already used, or one with no uses left, leaves the order at full price                                                       | `NESTED`: the savepoint undoes the coupon's writes and clears the failed statement       | [`coupons.ts`](examples/orders/coupons.ts)             |
+| Stock changes only inside an order's transaction                                                                                                   | `MANDATORY` on a decorated method                                                        | [`inventory.ts`](examples/orders/inventory.ts)         |
+| The confirmation goes out only after the order commits as paid, and not when payment is declined                                                   | `afterCommit`                                                                            | [`order-service.ts`](examples/orders/order-service.ts) |
+| The sales report cannot write, and its two queries see the same orders                                                                             | `readOnly` and `isolationLevel`                                                          | [`sales-report.ts`](examples/orders/sales-report.ts)   |
+| Each tenant's lock timeout applies when a transaction opens: one tenant gives up on a locked row while another waits. An unknown tenant is refused | `onBegin` with the tenant as `context`                                                   | [`database.ts`](examples/orders/database.ts)           |
+| Placing an order inside a transaction the caller opened fails before the charge                                                                    | `neverInTransaction` on the payment and notification clients                             | [`order-service.ts`](examples/orders/order-service.ts) |
+| Two customers order the last unit at the same moment: one order is placed, the other refused, and stock never goes negative                        | A conditional `UPDATE ... WHERE stock >= quantity`, with rows locked in product id order | [`inventory.ts`](examples/orders/inventory.ts)         |
+
+- Payment runs between the two transactions, so the service holds no connection or row lock while the payment service answers. A throw from the payment client leaves the order pending with its stock reserved, since the charge may have gone through.
+- The coupon step takes a use, then records the redemption. A customer's second use fails the insert on its primary key, which aborts the whole transaction in Postgres. The `NESTED` boundary's savepoint rolls that back along with the taken use, so the order continues.
+- A refused order writes its audit record while its own transaction still holds a connection, so it needs two at once. The example's pool has 10; see [Connections and pool sizing](#connections-and-pool-sizing).
+- Decorated methods join a transaction (`MANDATORY`, `NESTED`). Boundaries that open one use the function form, since the tenant is a per-call `context`.
+- The spec fakes only the outside payment and notification services. It creates its own database, `orders_example`, from [`schema.sql`](examples/orders/schema.sql).
+
 ## Spring to kysely-transactional
 
 | Spring                                                                                | kysely-transactional                                                                                                                                          |
@@ -515,6 +538,15 @@ The choices behind the behavior above, with the issue each came from.
 - The example's policy wraps the setting in `nullif(..., '')`, so a pooled connection that once held a tenant reads as no tenant.
 - `withTenant` refuses to run inside an open transaction, since a joined boundary would ignore the new tenant.
 - `vitest.config.ts` and `tsconfig.json` include `examples/`, so the example is typechecked, linted, and tested with the library.
+
+**Order service example** ([#21](https://github.com/lizmstanley/kysely-transactional/issues/21))
+
+- The manager is exported from a module, as in [Setup](#setup), so services use `@Transactional` at class definition. The pool opens on the first query, so the spec sets `DATABASE_URL` after import.
+- The race is settled by a conditional update, not `SELECT ... FOR UPDATE` then a check, since one statement both checks and takes the stock.
+- The per-tenant setting is `lock_timeout`, since a row lock on stock is what an order waits on. Assumption: the issue names no setting.
+- Refused orders are audited; declined payments are not, since the order row keeps `payment_failed`. Assumption.
+- `beforeCommit`, `afterRollback`, `afterCompletion`, `statementTimeoutMs`, and `rollbackFor` are left out: no step of placing an order needs them, and the issue lists the features to show.
+- Rejected: an HTTP server in the example. It adds a framework choice the library avoids.
 
 **Release** ([#10](https://github.com/lizmstanley/kysely-transactional/issues/10))
 
