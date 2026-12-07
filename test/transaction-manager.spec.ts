@@ -789,7 +789,7 @@ describe('createTransactionManager', () => {
             const errors: unknown[] = [];
             const ran: string[] = [];
             const manager = createTransactionManager(db, {
-                onAfterCommitError: (e) => {
+                onAfterCompletionError: (e) => {
                     errors.push(e);
                 },
             });
@@ -816,7 +816,9 @@ describe('createTransactionManager', () => {
             onTestFinished(() => {
                 consoleError.mockRestore();
             });
-            const manager = createTransactionManager(db, { onAfterCommitError: () => Promise.reject(handlerError) });
+            const manager = createTransactionManager(db, {
+                onAfterCompletionError: () => Promise.reject(handlerError),
+            });
 
             await manager.transactional(() => {
                 manager.afterCommit(() => Promise.reject(new Error('after commit')));

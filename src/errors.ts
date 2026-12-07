@@ -17,11 +17,16 @@ export class TransactionNotAllowedError extends Error {
     }
 }
 
+export type TransactionHook = 'beforeCommit' | 'afterCommit' | 'afterRollback' | 'afterCompletion';
+
 export class TransactionNotOpenError extends Error {
     override name = 'TransactionNotOpenError';
+    /** The registration that was called with no open transaction. */
+    readonly hook: TransactionHook;
 
-    constructor() {
-        super('kysely-transactional: afterCommit requires an open transaction');
+    constructor(hook: TransactionHook) {
+        super('kysely-transactional: registering transaction work requires an open transaction');
+        this.hook = hook;
     }
 }
 
