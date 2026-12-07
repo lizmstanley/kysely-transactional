@@ -39,3 +39,31 @@ export class ConcurrentNestedTransactionError extends Error {
         super('kysely-transactional: NESTED boundaries on one transaction must nest, not overlap');
     }
 }
+
+export class TransactionSettingsConflictError extends Error {
+    override name = 'TransactionSettingsConflictError';
+    readonly setting: 'isolationLevel' | 'readOnly';
+    readonly requested: string | boolean;
+    readonly open: string | boolean | undefined;
+
+    constructor(
+        setting: 'isolationLevel' | 'readOnly',
+        requested: string | boolean,
+        open: string | boolean | undefined,
+    ) {
+        super('kysely-transactional: a boundary that joins an open transaction cannot change its settings');
+        this.setting = setting;
+        this.requested = requested;
+        this.open = open;
+    }
+}
+
+export class InvalidStatementTimeoutError extends Error {
+    override name = 'InvalidStatementTimeoutError';
+    readonly statementTimeoutMs: unknown;
+
+    constructor(statementTimeoutMs: unknown) {
+        super('kysely-transactional: statementTimeoutMs must be an integer from 1 to 2147483647');
+        this.statementTimeoutMs = statementTimeoutMs;
+    }
+}

@@ -1,10 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { ControlledTransaction, Kysely, Transaction } from 'kysely';
+import { sql, type ControlledTransaction, type IsolationLevel, type Kysely, type Transaction } from 'kysely';
 import {
     ConcurrentNestedTransactionError,
+    InvalidStatementTimeoutError,
     TransactionNotAllowedError,
     TransactionNotOpenError,
     TransactionRequiredError,
+    TransactionSettingsConflictError,
     UnknownPropagationError,
 } from './errors.js';
 
@@ -31,12 +33,42 @@ export type OnBegin<DB, Context> = (trx: Transaction<DB>, context: Context | und
 
 export type AfterCommitWork = () => Promise<void> | void;
 
+/** Postgres rejects Kysely's `'snapshot'`. */
+type PostgresIsolationLevel = Exclude<IsolationLevel, 'snapshot'>;
+
 export interface TransactionalOptions<DB, Context = undefined> {
     readonly propagation?: Propagation;
     /** Replaces the manager's `onBegin` when this boundary opens a transaction. */
     readonly onBegin?: OnBegin<DB, Context>;
     /** Passed to the begin hook when this boundary opens a transaction; ignored when it joins one. */
     readonly context?: Context;
+    /**
+     * Sets the isolation level when this boundary opens a transaction; unset keeps the database default.
+     * A joining boundary that sets one other than the opener's explicit level throws
+     * {@link TransactionSettingsConflictError}.
+     */
+    readonly isolationLevel?: PostgresIsolationLevel;
+    /**
+     * Opens the transaction `READ ONLY` (`true`) or `READ WRITE` (`false`); unset keeps the database
+     * default. A joining boundary that sets one other than the open transaction's mode throws
+     * {@link TransactionSettingsConflictError}. That mode is read write unless the opener set `true`,
+     * which assumes a read write database default.
+     */
+    readonly readOnly?: boolean;
+    /**
+     * Limits each statement of a transaction this boundary opens, begin hook included, through
+     * `SET LOCAL statement_timeout`. A statement past it fails, and the transaction rolls back unless
+     * `rollbackFor` exempts the error. Ignored when the boundary joins a transaction.
+     */
+    readonly statementTimeoutMs?: number;
+    /**
+     * Decides whether a throw from the function rolls back the transaction this boundary opened; ignored
+     * when it joins one. Unset, every throw rolls back. Returning `false` commits the work and still
+     * rethrows the error. After a failed statement Postgres turns that commit into a rollback, and the
+     * boundary rejects with the commit error instead. A throw from `rollbackFor` itself rolls back and
+     * rejects with that throw.
+     */
+    readonly rollbackFor?: (error: unknown) => boolean;
 }
 
 export interface TransactionManagerOptions<DB, Context = undefined> {
@@ -52,11 +84,15 @@ export interface TransactionManager<DB, Context = undefined> {
      * and on a throw rolls back and rethrows the original error. A boundary that joined one leaves
      * commit and rollback to the boundary that opened it.
      * @param options.propagation defaults to `REQUIRED`.
-     * @param options.onBegin and `options.context` apply only when this boundary opens the transaction.
+     * @param options.onBegin, `context`, `statementTimeoutMs`, and `rollbackFor` apply only when this boundary
+     * opens the transaction. `isolationLevel` and `readOnly` set up a transaction it opens, and must match one it joins.
      * @returns what `fn` resolves to.
      * @throws {TransactionRequiredError} for `MANDATORY` with no open transaction.
      * @throws {TransactionNotAllowedError} for `NEVER` inside an open transaction.
      * @throws {ConcurrentNestedTransactionError} for `NESTED` boundaries that overlap without nesting.
+     * @throws {TransactionSettingsConflictError} when a joining boundary asks for another isolation level or access mode.
+     * @throws {InvalidStatementTimeoutError} when this boundary opens a transaction and `statementTimeoutMs` is
+     * not an integer from 1 to 2147483647.
      */
     transactional: <T>(fn: () => Promise<T>, options?: TransactionalOptions<DB, Context>) => Promise<T>;
 
@@ -104,16 +140,26 @@ export function createTransactionManager<DB, Context = undefined>(
         fn: () => Promise<T>,
         options: TransactionalOptions<DB, Context>,
     ): Promise<T> {
+        const { statementTimeoutMs, rollbackFor } = options;
+        if (statementTimeoutMs !== undefined) assertStatementTimeout(statementTimeoutMs);
         const onBegin = options.onBegin ?? managerOptions.onBegin;
-        // Started from the root instance: Kysely's Transaction.startTransaction() is unsupported.
-        const trx = await db.startTransaction().execute();
-        const state: TransactionState<DB> = { trx, isOpen: true, afterCommitWork: [], savepoints: [] };
-        let result: T;
+        const trx = await startTransaction(options);
+        const state: TransactionState<DB> = {
+            trx,
+            isolationLevel: options.isolationLevel,
+            isReadOnly: options.readOnly ?? false,
+            isOpen: true,
+            afterCommitWork: [],
+            savepoints: [],
+        };
+        let outcome: PromiseSettledResult<T>;
         try {
-            result = await storage.run({ state, savepoint: undefined }, async () => {
+            outcome = await storage.run({ state, savepoint: undefined }, async () => {
+                if (statementTimeoutMs !== undefined) await setStatementTimeout(trx, statementTimeoutMs);
                 await onBegin?.(trx, options.context);
-                return fn();
+                return settle(fn);
             });
+            if (outcome.status === 'rejected' && (rollbackFor?.(outcome.reason) ?? true)) throw outcome.reason;
         } catch (error) {
             await rollbackKeepingError(trx);
             throw error;
@@ -128,7 +174,28 @@ export function createTransactionManager<DB, Context = undefined>(
             throw error;
         }
         scheduleAfterCommit(state.afterCommitWork);
-        return result;
+        if (outcome.status === 'rejected') throw outcome.reason;
+        return outcome.value;
+    }
+
+    // Started from the root instance: Kysely's Transaction.startTransaction() is unsupported.
+    function startTransaction(options: TransactionalOptions<DB, Context>): Promise<ControlledTransaction<DB>> {
+        let builder = db.startTransaction();
+        if (options.isolationLevel !== undefined) builder = builder.setIsolationLevel(options.isolationLevel);
+        if (options.readOnly !== undefined)
+            builder = builder.setAccessMode(options.readOnly ? 'read only' : 'read write');
+        return builder.execute();
+    }
+
+    function assertJoinable(context: TransactionContext<DB>, options: TransactionalOptions<DB, Context>): void {
+        const { isolationLevel, readOnly } = options;
+        const { state } = context;
+        if (isolationLevel !== undefined && isolationLevel !== state.isolationLevel) {
+            throw new TransactionSettingsConflictError('isolationLevel', isolationLevel, state.isolationLevel);
+        }
+        if (readOnly !== undefined && readOnly !== state.isReadOnly) {
+            throw new TransactionSettingsConflictError('readOnly', readOnly, state.isReadOnly);
+        }
     }
 
     async function runInSavepoint<T>(fn: () => Promise<T>, context: TransactionContext<DB>): Promise<T> {
@@ -205,17 +272,22 @@ export function createTransactionManager<DB, Context = undefined>(
         const isInTransaction = context !== undefined;
         switch (propagation) {
             case 'REQUIRED':
-                return isInTransaction ? fn() : runInNewTransaction(fn, options);
+                if (!isInTransaction) return runInNewTransaction(fn, options);
+                assertJoinable(context, options);
+                return fn();
             case 'REQUIRES_NEW':
                 return runInNewTransaction(fn, options);
             case 'MANDATORY':
                 if (!isInTransaction) throw new TransactionRequiredError();
+                assertJoinable(context, options);
                 return fn();
             case 'NEVER':
                 if (isInTransaction) throw new TransactionNotAllowedError();
                 return fn();
             case 'NESTED':
-                return isInTransaction ? runInSavepoint(fn, context) : runInNewTransaction(fn, options);
+                if (!isInTransaction) return runInNewTransaction(fn, options);
+                assertJoinable(context, options);
+                return runInSavepoint(fn, context);
             default: {
                 const unknownPropagation: never = propagation;
                 throw new UnknownPropagationError(unknownPropagation);
@@ -258,6 +330,9 @@ export type TransactionalMethodDecorator = <This, M extends AsyncMethod<This>>(
 interface TransactionState<DB> {
     // Kysely tracks savepoint names in the transaction's type; these names are generated at run time.
     readonly trx: ControlledTransaction<DB, string[]>;
+    /** As the opener set it; `undefined` is the database default. */
+    readonly isolationLevel: PostgresIsolationLevel | undefined;
+    readonly isReadOnly: boolean;
     readonly afterCommitWork: AfterCommitWork[];
     /** Savepoints of the nested boundaries still running, innermost last. */
     readonly savepoints: Savepoint[];
@@ -286,6 +361,29 @@ interface TransactionContext<DB> {
     readonly state: TransactionState<DB>;
     /** The nested boundary this async context runs under, if any. */
     readonly savepoint: Savepoint | undefined;
+}
+
+// Postgres caps statement_timeout at INT_MAX milliseconds.
+const maxStatementTimeoutMs = 2_147_483_647;
+
+function assertStatementTimeout(statementTimeoutMs: number): void {
+    const isInRange =
+        Number.isInteger(statementTimeoutMs) && statementTimeoutMs >= 1 && statementTimeoutMs <= maxStatementTimeoutMs;
+    if (!isInRange) throw new InvalidStatementTimeoutError(statementTimeoutMs);
+}
+
+// set_config with is_local true is SET LOCAL with a bound parameter; a bare number string is milliseconds.
+async function setStatementTimeout<DB>(trx: Transaction<DB>, statementTimeoutMs: number): Promise<void> {
+    await sql`select set_config('statement_timeout', ${String(statementTimeoutMs)}, true)`.execute(trx);
+}
+
+// Captures fn's rejection so the caller can decide whether it rolls back.
+async function settle<T>(fn: () => Promise<T>): Promise<PromiseSettledResult<T>> {
+    try {
+        return { status: 'fulfilled', value: await fn() };
+    } catch (reason) {
+        return { status: 'rejected', reason };
+    }
 }
 
 // The caller needs the error that ended the unit of work. Kysely releases the connection even when
