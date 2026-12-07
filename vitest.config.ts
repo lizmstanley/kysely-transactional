@@ -26,7 +26,7 @@ export default defineConfig({
     plugins: [lowerStandardDecorators()],
     test: {
         environment: 'node',
-        include: ['src/**/*.spec.ts', 'test/**/*.spec.ts'],
+        include: ['src/**/*.spec.ts', 'test/**/*.spec.ts', 'examples/**/*.spec.ts'],
         globalSetup: ['test/postgres-container.ts'],
     },
 });
