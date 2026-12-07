@@ -27,6 +27,12 @@ export interface TransactionManager<DB> {
      */
     transactional: <T>(fn: () => Promise<T>, options?: TransactionalOptions) => Promise<T>;
 
+    /**
+     * Standard (TC39) method decorator: each call of the decorated method runs under `transactional`
+     * with `options`. Accepts only methods that return a promise.
+     */
+    Transactional: (options?: TransactionalOptions) => TransactionalMethodDecorator;
+
     /** @returns the open transaction of the current async context, or the root `Kysely` instance. */
     getExecutor: () => Kysely<DB>;
 }
@@ -88,11 +94,30 @@ export function createTransactionManager<DB>(db: Kysely<DB>): TransactionManager
         }
     }
 
+    function Transactional(options?: TransactionalOptions): TransactionalMethodDecorator {
+        return (method) =>
+            // The wrapper takes and returns what `method` does, which TypeScript cannot infer for a generic method type.
+            function (this: ThisParameterType<typeof method>, ...args: Parameters<typeof method>) {
+                return transactional(() => method.apply(this, args), options);
+            } as typeof method;
+    }
+
     return {
         transactional,
+        Transactional,
         getExecutor: () => openTransaction() ?? db,
     };
 }
+
+// ClassMethodDecoratorContext requires `(...args: any) => any`; a narrower args type is rejected.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type AsyncMethod<This> = (this: This, ...args: any[]) => Promise<unknown>;
+
+// Typed on the whole method so a generic method keeps its type parameters.
+export type TransactionalMethodDecorator = <This, M extends AsyncMethod<This>>(
+    method: M,
+    context: ClassMethodDecoratorContext<This, M>,
+) => M;
 
 interface TransactionState<DB> {
     readonly trx: ControlledTransaction<DB>;
