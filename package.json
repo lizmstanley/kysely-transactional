@@ -1,6 +1,6 @@
 {
     "name": "kysely-transactional",
-    "version": "0.0.1",
+    "version": "1.0.0",
     "private": false,
     "description": "Spring-style declarative transaction boundaries for Kysely using AsyncLocalStorage",
     "keywords": [
