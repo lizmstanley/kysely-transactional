@@ -4,8 +4,6 @@ Spring-style declarative transaction boundaries for Kysely.
 
 You mark a unit of work as transactional, and any code beneath it gets the open transaction from the library instead of a transaction object passed through every call. Propagation rules decide whether a boundary joins, opens, demands, refuses, or nests a transaction, the same way Spring's `@Transactional` does. If you know Spring, the [mapping table](#spring-to-kysely-transactional) is the fastest way in.
 
-**Pre-release.** The API may change before 1.0 and is not ready for use.
-
 - [Requirements](#requirements)
 - [Install](#install)
 - [Setup](#setup)
@@ -21,6 +19,7 @@ You mark a unit of work as transactional, and any code beneath it gets the open 
 - [Errors](#errors)
 - [Design decisions](#design-decisions)
 - [Development](#development)
+- [Releasing](#releasing)
 
 ## Requirements
 
@@ -487,7 +486,7 @@ The choices behind the behavior above, with the issue each came from.
 - A before-commit throw rolls back and the boundary rejects with it.
 - A failed `COMMIT` ends `'rolledBack'`; no `'unknown'` outcome. Assumption: nothing asked for one.
 - Before-commit work registered by earlier before-commit work runs in the same pass. Assumption.
-- One error handler, `onAfterCompletionError`, for all after work. Assumption for the name; the API is pre-release.
+- One error handler, `onAfterCompletionError`, for all after work. Assumption for the name.
 - After work types are `TransactionWork` and `AfterCompletionWork`, which receives a `TransactionOutcome`.
 - `TransactionNotOpenError` carries the called registration on a typed `hook` field.
 
@@ -517,6 +516,15 @@ The choices behind the behavior above, with the issue each came from.
 - `withTenant` refuses to run inside an open transaction, since a joined boundary would ignore the new tenant.
 - `vitest.config.ts` and `tsconfig.json` include `examples/`, so the example is typechecked, linted, and tested with the library.
 
+**Release** ([#10](https://github.com/lizmstanley/kysely-transactional/issues/10))
+
+- Publishing a GitHub release publishes to npm with npm trusted publishing (OIDC), which adds a provenance attestation. A long-lived `NPM_TOKEN` secret was rejected.
+- Release notes live in GitHub releases; there is no `CHANGELOG.md`.
+- The workflow refuses a release whose tag is not `v` plus the `package.json` version, so a tag cannot publish a different version than it names.
+- The workflow refuses a prerelease version, since npm would publish it only with a dist-tag other than `latest` and nothing asks for prereleases yet.
+- The workflow reruns typecheck, lint, and tests on the tagged commit before it publishes.
+- CI builds with `npm pack --dry-run`, which runs `prepack` the way `npm publish` does, so the PR builds the package the same way the release will.
+
 ### Not verified
 
 - Dialects other than Postgres, including whether a failed `ROLLBACK TO SAVEPOINT` on MySQL could let failed nested work commit.
@@ -533,3 +541,11 @@ npm run typecheck
 npm run lint
 npm test
 ```
+
+## Releasing
+
+1. Run `npm version <version> --no-git-tag-version` to set the version in `package.json` and `package-lock.json`, and merge that to `main`.
+2. Create a GitHub release on `main` with a new tag `v<version>` and the release notes.
+3. Publishing the release runs [`.github/workflows/release.yml`](.github/workflows/release.yml), which checks the tag against `package.json`, runs the checks and tests, and publishes to npm.
+
+npm trusted publishing must list this repository and `release.yml` as a trusted publisher for the package on npmjs.com.

@@ -1,0 +1,49 @@
+name: Release
+
+on:
+    release:
+        types: [published]
+
+permissions:
+    contents: read
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: false
+
+jobs:
+    publish:
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        permissions:
+            contents: read
+            id-token: write
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+              with:
+                  node-version-file: .nvmrc
+                  registry-url: https://registry.npmjs.org
+                  cache: npm
+            - name: Check the tag matches the package version
+              env:
+                  TAG: ${{ github.event.release.tag_name }}
+              run: |
+                  version="$(node -p 'require("./package.json").version')"
+                  if [ "$TAG" != "v$version" ]; then
+                      echo "::error::Release tag $TAG does not match package.json version v$version"
+                      exit 1
+                  fi
+                  case "$version" in
+                      *-*)
+                          echo "::error::Prerelease $version needs a dist-tag other than latest; this workflow publishes stable versions only"
+                          exit 1
+                          ;;
+                  esac
+            - run: npm ci
+            - run: npm run typecheck
+            - run: npm run lint
+            - run: npm test
+            - run: npm publish
