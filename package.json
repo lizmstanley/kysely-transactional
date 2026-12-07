@@ -1,12 +1,59 @@
 {
-  "name": "kysely-transactional",
-  "version": "0.0.1",
-  "private": false,
-  "description": "Spring-style declarative transaction boundaries for Kysely using AsyncLocalStorage",
-  "license": "MIT",
-  "main": "index.js",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/lizmstanley/kysely-transactional"
-  }
+    "name": "kysely-transactional",
+    "version": "0.0.1",
+    "private": false,
+    "description": "Spring-style declarative transaction boundaries for Kysely using AsyncLocalStorage",
+    "keywords": [
+        "kysely",
+        "transaction",
+        "asynclocalstorage"
+    ],
+    "author": "Liz Stanley",
+    "license": "MIT",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/lizmstanley/kysely-transactional.git"
+    },
+    "homepage": "https://github.com/lizmstanley/kysely-transactional#readme",
+    "type": "module",
+    "exports": {
+        ".": {
+            "types": "./dist/index.d.ts",
+            "default": "./dist/index.js"
+        }
+    },
+    "types": "./dist/index.d.ts",
+    "files": [
+        "dist"
+    ],
+    "sideEffects": false,
+    "scripts": {
+        "build": "tsc -p tsconfig.build.json",
+        "typecheck": "tsc --noEmit",
+        "lint": "eslint . && prettier --check .",
+        "format": "prettier --write .",
+        "test": "vitest run",
+        "test:watch": "vitest",
+        "prepack": "npm run build"
+    },
+    "peerDependencies": {
+        "kysely": ">=0.28"
+    },
+    "devDependencies": {
+        "@eslint/js": "^10.0.1",
+        "@testcontainers/postgresql": "^12.2.2",
+        "@types/node": "^22.19.0",
+        "@types/pg": "^8.23.1",
+        "eslint": "^10.16.0",
+        "eslint-config-prettier": "^10.1.9",
+        "kysely": "^0.29.9",
+        "pg": "^8.23.1",
+        "prettier": "^3.10.2",
+        "typescript": "~6.0.3",
+        "typescript-eslint": "^8.74.0",
+        "vitest": "^5.1.2"
+    },
+    "engines": {
+        "node": ">=22"
+    }
 }
