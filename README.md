@@ -2,12 +2,12 @@
 
 Spring-style declarative transaction boundaries for Kysely.
 
-**Pre-release.** The package has no public API yet and is not ready for use.
+**Pre-release.** The API may change before 1.0 and is not ready for use.
 
 ## Requirements
 
 - Node.js 22 or later
-- Kysely 0.28 or later, installed by the consuming project
+- Kysely 0.28.19 or later, installed by the consuming project
 
 ## Development
 
