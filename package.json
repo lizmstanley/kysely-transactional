@@ -37,7 +37,7 @@
         "prepack": "npm run build"
     },
     "peerDependencies": {
-        "kysely": ">=0.28"
+        "kysely": ">=0.28.19"
     },
     "devDependencies": {
         "@eslint/js": "^10.0.1",
