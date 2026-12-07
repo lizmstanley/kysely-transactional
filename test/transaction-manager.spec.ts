@@ -861,10 +861,6 @@ describe('createTransactionManager', () => {
             withRetries(): this {
                 return this;
             }
-
-            connect(): Promise<this> {
-                return Promise.resolve(this);
-            }
         }
 
         async function expectRefused(call: () => unknown, callName: string): Promise<void> {
@@ -912,12 +908,6 @@ describe('createTransactionManager', () => {
 
         it('keeps the guard on a client that a wrapped method returns as itself', async () => {
             const client = neverInTransaction(new RemoteClient()).withRetries();
-
-            await expectRefused(() => client.fetchUser(7), 'RemoteClient.fetchUser');
-        });
-
-        it('keeps the guard on a client that a wrapped method resolves to', async () => {
-            const client = await neverInTransaction(new RemoteClient()).connect();
 
             await expectRefused(() => client.fetchUser(7), 'RemoteClient.fetchUser');
         });

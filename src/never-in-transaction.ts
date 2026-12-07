@@ -30,9 +30,8 @@ export function guardNeverInTransaction<T extends object>(target: T, isInTransac
                 refuseInTransaction(call);
                 // The unwrapped object as `this`: class private fields reject the proxy.
                 const result = Reflect.apply(method, this === proxy ? object : this, args);
-                // A method that returns or resolves to its own object must not hand back an unguarded client.
-                const guardSelf = (value: unknown): unknown => (value === object ? proxy : value);
-                return result instanceof Promise ? result.then(guardSelf) : guardSelf(result);
+                // A method that returns its own object must not hand back an unguarded client.
+                return result === object ? proxy : result;
             };
         },
     });
