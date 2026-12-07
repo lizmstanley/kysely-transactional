@@ -5,6 +5,7 @@ import {
     InvalidStatementTimeoutError,
     TransactionNotAllowedError,
     TransactionNotOpenError,
+    type TransactionHook,
     TransactionRequiredError,
     TransactionSettingsConflictError,
     UnknownPropagationError,
@@ -32,7 +33,12 @@ export type Propagation = 'REQUIRED' | 'REQUIRES_NEW' | 'MANDATORY' | 'NEVER' | 
  */
 export type OnBegin<DB, Context> = (trx: Transaction<DB>, context: Context | undefined) => Promise<void> | void;
 
-export type AfterCommitWork = () => Promise<void> | void;
+export type TransactionWork = () => Promise<void> | void;
+
+/** How a transaction ended. A failed `COMMIT` reports `'rolledBack'`, even when a dropped connection leaves the real outcome unknown. */
+export type TransactionOutcome = 'committed' | 'rolledBack';
+
+export type AfterCompletionWork = (outcome: TransactionOutcome) => Promise<void> | void;
 
 /** Postgres rejects Kysely's `'snapshot'`. */
 type PostgresIsolationLevel = Exclude<IsolationLevel, 'snapshot'>;
@@ -75,8 +81,8 @@ export interface TransactionalOptions<DB, Context = undefined> {
 export interface TransactionManagerOptions<DB, Context = undefined> {
     /** The begin hook for every boundary that opens a transaction and sets none of its own. */
     readonly onBegin?: OnBegin<DB, Context>;
-    /** Receives each error thrown by after-commit work. Defaults to `console.error`. */
-    readonly onAfterCommitError?: (error: unknown) => Promise<void> | void;
+    /** Receives each error thrown by after-commit, after-rollback, or after-completion work. Defaults to `console.error`. */
+    readonly onAfterCompletionError?: (error: unknown) => Promise<void> | void;
 }
 
 export interface TransactionManager<DB, Context = undefined> {
@@ -107,13 +113,39 @@ export interface TransactionManager<DB, Context = undefined> {
     getExecutor: () => Kysely<DB>;
 
     /**
-     * Schedules `work` to run once the open transaction commits: after the boundary that opened it
-     * resolves, in registration order, one at a time, outside any transaction. Never runs if the
-     * transaction, or a nested boundary it was scheduled under, rolls back. Errors go to
-     * `onAfterCommitError` and the next work still runs.
+     * Schedules `work` to run inside the open transaction just before it commits, after the function of
+     * the boundary that opened it returns, in registration order, one at a time. Work registered meanwhile
+     * runs in the same pass. Work registered under a nested boundary joins the end of the enclosing list
+     * when that boundary returns. A throw rolls the transaction back and the boundary rejects with it. Never runs
+     * if the transaction, or a nested boundary it was scheduled under, rolls back first.
      * @throws {TransactionNotOpenError} when no transaction is open.
      */
-    afterCommit: (work: AfterCommitWork) => void;
+    beforeCommit: (work: TransactionWork) => void;
+
+    /**
+     * Schedules `work` to run once the open transaction commits: after the boundary that opened it
+     * settles, in registration order, one at a time, outside any transaction. Work registered under a
+     * nested boundary joins the end of the enclosing list when that boundary returns. Never runs if the
+     * transaction, or a nested boundary it was scheduled under, rolls back. Errors go to
+     * `onAfterCompletionError` and the next work still runs.
+     * @throws {TransactionNotOpenError} when no transaction is open.
+     */
+    afterCommit: (work: TransactionWork) => void;
+
+    /**
+     * Schedules `work` to run once the open transaction rolls back, like after-commit work. A nested
+     * boundary rolling back to its savepoint does not run it, and does not drop it.
+     * @throws {TransactionNotOpenError} when no transaction is open.
+     */
+    afterRollback: (work: TransactionWork) => void;
+
+    /**
+     * Schedules `work` to run once the open transaction ends either way, after its after-commit or
+     * after-rollback work, like after-commit work. A nested boundary rolling back to its savepoint does
+     * not run it, and does not drop it.
+     * @throws {TransactionNotOpenError} when no transaction is open.
+     */
+    afterCompletion: (work: AfterCompletionWork) => void;
 
     /**
      * Wraps a client that calls other services, so a remote call cannot hold this manager's
@@ -138,8 +170,8 @@ export function createTransactionManager<DB, Context = undefined>(
     managerOptions: TransactionManagerOptions<DB, Context> = {},
 ): TransactionManager<DB, Context> {
     const storage = new AsyncLocalStorage<TransactionContext<DB>>();
-    const reportAfterCommitError =
-        managerOptions.onAfterCommitError ??
+    const reportAfterCompletionError =
+        managerOptions.onAfterCompletionError ??
         ((error: unknown) => {
             console.error(error);
         });
@@ -154,42 +186,58 @@ export function createTransactionManager<DB, Context = undefined>(
         fn: () => Promise<T>,
         options: TransactionalOptions<DB, Context>,
     ): Promise<T> {
-        const { statementTimeoutMs, rollbackFor } = options;
-        if (statementTimeoutMs !== undefined) assertStatementTimeout(statementTimeoutMs);
-        const onBegin = options.onBegin ?? managerOptions.onBegin;
+        if (options.statementTimeoutMs !== undefined) assertStatementTimeout(options.statementTimeoutMs);
         const trx = await startTransaction(options);
         const state: TransactionState<DB> = {
             trx,
             isolationLevel: options.isolationLevel,
             isReadOnly: options.readOnly ?? false,
             isOpen: true,
+            beforeCommitWork: [],
             afterCommitWork: [],
+            afterRollbackWork: [],
+            afterCompletionWork: [],
             savepoints: [],
         };
         let outcome: PromiseSettledResult<T>;
         try {
-            outcome = await storage.run({ state, savepoint: undefined }, async () => {
-                if (statementTimeoutMs !== undefined) await setStatementTimeout(trx, statementTimeoutMs);
-                await onBegin?.(trx, options.context);
+            outcome = await runUntilCommit(fn, options, state);
+            await trx.commit().execute();
+        } catch (error) {
+            // Also after a failed commit: Kysely keeps the connection then unless the database aborted the transaction.
+            await rollbackKeepingError(trx);
+            scheduleAfterCompletion(state, 'rolledBack');
+            throw error;
+        }
+        scheduleAfterCompletion(state, 'committed');
+        if (outcome.status === 'rejected') throw outcome.reason;
+        return outcome.value;
+    }
+
+    // A throw rolls back. Settles with fn's outcome when the transaction should commit.
+    async function runUntilCommit<T>(
+        fn: () => Promise<T>,
+        options: TransactionalOptions<DB, Context>,
+        state: TransactionState<DB>,
+    ): Promise<PromiseSettledResult<T>> {
+        const { statementTimeoutMs, rollbackFor } = options;
+        const onBegin = options.onBegin ?? managerOptions.onBegin;
+        const context: TransactionContext<DB> = { state, savepoint: undefined };
+        try {
+            const outcome = await storage.run(context, async () => {
+                if (statementTimeoutMs !== undefined) await setStatementTimeout(state.trx, statementTimeoutMs);
+                await onBegin?.(state.trx, options.context);
                 return settle(fn);
             });
             if (outcome.status === 'rejected' && (rollbackFor?.(outcome.reason) ?? true)) throw outcome.reason;
-        } catch (error) {
-            await rollbackKeepingError(trx);
-            throw error;
+            // An array iterator rereads the length each step, so work that earlier work registers also runs.
+            await storage.run(context, async () => {
+                for (const item of state.beforeCommitWork) await item();
+            });
+            return outcome;
         } finally {
             state.isOpen = false;
         }
-        try {
-            await trx.commit().execute();
-        } catch (error) {
-            // Kysely keeps the connection after a failed commit unless the database aborted the transaction.
-            await rollbackKeepingError(trx);
-            throw error;
-        }
-        scheduleAfterCommit(state.afterCommitWork);
-        if (outcome.status === 'rejected') throw outcome.reason;
-        return outcome.value;
     }
 
     // Started from the root instance: Kysely's Transaction.startTransaction() is unsupported.
@@ -218,6 +266,7 @@ export function createTransactionManager<DB, Context = undefined>(
         if (state.savepoints.at(-1) !== context.savepoint) throw new ConcurrentNestedTransactionError();
         const savepoint: Savepoint = {
             name: `kysely_transactional_${String(state.savepoints.length + 1)}`,
+            beforeCommitWork: [],
             afterCommitWork: [],
             parent: context.savepoint,
             isOpen: true,
@@ -226,7 +275,9 @@ export function createTransactionManager<DB, Context = undefined>(
         try {
             await state.trx.savepoint(savepoint.name).execute();
             const result = await runUnderSavepoint(fn, state, savepoint);
-            afterCommitScope(savepoint.parent, state).afterCommitWork.push(...savepoint.afterCommitWork);
+            const scope = commitScope(savepoint.parent, state);
+            scope.beforeCommitWork.push(...savepoint.beforeCommitWork);
+            scope.afterCommitWork.push(...savepoint.afterCommitWork);
             return result;
         } finally {
             savepoint.isOpen = false;
@@ -254,14 +305,18 @@ export function createTransactionManager<DB, Context = undefined>(
     }
 
     // setImmediate lets the caller resume first; exit() keeps the work out of any still-open outer transaction.
-    function scheduleAfterCommit(work: readonly AfterCommitWork[]): void {
+    function scheduleAfterCompletion(state: TransactionState<DB>, outcome: TransactionOutcome): void {
+        const work: readonly TransactionWork[] = [
+            ...(outcome === 'committed' ? state.afterCommitWork : state.afterRollbackWork),
+            ...state.afterCompletionWork.map((item) => () => item(outcome)),
+        ];
         if (work.length === 0) return;
         setImmediate(() => {
-            void storage.exit(() => runAfterCommit(work));
+            void storage.exit(() => runAfterCompletion(work));
         });
     }
 
-    async function runAfterCommit(work: readonly AfterCommitWork[]): Promise<void> {
+    async function runAfterCompletion(work: readonly TransactionWork[]): Promise<void> {
         for (const item of work) {
             try {
                 await item();
@@ -274,7 +329,7 @@ export function createTransactionManager<DB, Context = undefined>(
     // A throw here would be an unhandled rejection, which ends the process, long after the caller returned.
     async function reportKeepingProcessUp(error: unknown): Promise<void> {
         try {
-            await reportAfterCommitError(error);
+            await reportAfterCompletionError(error);
         } catch (reportError) {
             console.error(reportError);
         }
@@ -317,17 +372,33 @@ export function createTransactionManager<DB, Context = undefined>(
             } as typeof method;
     }
 
-    function afterCommit(work: AfterCommitWork): void {
+    function contextToRegister(hook: TransactionHook): TransactionContext<DB> {
         const context = openContext();
-        if (context === undefined) throw new TransactionNotOpenError();
-        afterCommitScope(context.savepoint, context.state).afterCommitWork.push(work);
+        if (context === undefined) throw new TransactionNotOpenError(hook);
+        return context;
+    }
+
+    function commitScopeToRegister(hook: TransactionHook): CommitScope {
+        const { savepoint, state } = contextToRegister(hook);
+        return commitScope(savepoint, state);
     }
 
     return {
         transactional,
         Transactional,
         getExecutor: () => openContext()?.state.trx ?? db,
-        afterCommit,
+        beforeCommit: (work) => {
+            commitScopeToRegister('beforeCommit').beforeCommitWork.push(work);
+        },
+        afterCommit: (work) => {
+            commitScopeToRegister('afterCommit').afterCommitWork.push(work);
+        },
+        afterRollback: (work) => {
+            contextToRegister('afterRollback').state.afterRollbackWork.push(work);
+        },
+        afterCompletion: (work) => {
+            contextToRegister('afterCompletion').state.afterCompletionWork.push(work);
+        },
         neverInTransaction: (target) => guardNeverInTransaction(target, () => openContext() !== undefined),
     };
 }
@@ -348,25 +419,30 @@ interface TransactionState<DB> {
     /** As the opener set it; `undefined` is the database default. */
     readonly isolationLevel: PostgresIsolationLevel | undefined;
     readonly isReadOnly: boolean;
-    readonly afterCommitWork: AfterCommitWork[];
+    readonly beforeCommitWork: TransactionWork[];
+    readonly afterCommitWork: TransactionWork[];
+    readonly afterRollbackWork: TransactionWork[];
+    readonly afterCompletionWork: AfterCompletionWork[];
     /** Savepoints of the nested boundaries still running, innermost last. */
     readonly savepoints: Savepoint[];
     isOpen: boolean;
 }
 
-interface Savepoint {
+/** Work that runs only if the writes before it commit. */
+interface CommitScope {
+    readonly beforeCommitWork: TransactionWork[];
+    readonly afterCommitWork: TransactionWork[];
+}
+
+/** Its commit scope moves to the enclosing scope on release and is dropped on rollback. */
+interface Savepoint extends CommitScope {
     readonly name: string;
-    /** Moves to the enclosing scope on release; dropped on rollback. */
-    readonly afterCommitWork: AfterCommitWork[];
     readonly parent: Savepoint | undefined;
     isOpen: boolean;
 }
 
 // Work that a boundary left running after it ended writes through the nearest enclosing scope still open.
-function afterCommitScope<DB>(
-    savepoint: Savepoint | undefined,
-    state: TransactionState<DB>,
-): { readonly afterCommitWork: AfterCommitWork[] } {
+function commitScope<DB>(savepoint: Savepoint | undefined, state: TransactionState<DB>): CommitScope {
     let scope = savepoint;
     while (scope !== undefined && !scope.isOpen) scope = scope.parent;
     return scope ?? state;
