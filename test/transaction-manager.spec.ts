@@ -1,9 +1,11 @@
-import { AbortedTransactionError, type Generated, Kysely, PostgresDialect, sql } from 'kysely';
+import { AbortedTransactionError, type Generated, Kysely, PostgresDialect, sql, type Transaction } from 'kysely';
+import { setImmediate as nextMacrotask } from 'node:timers/promises';
 import pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, inject, it, onTestFinished, vi } from 'vitest';
 import {
     createTransactionManager,
     TransactionNotAllowedError,
+    TransactionNotOpenError,
     TransactionRequiredError,
     UnknownPropagationError,
     type Propagation,
@@ -20,7 +22,7 @@ function createDb(pool: pg.Pool): Kysely<Database> {
 describe('createTransactionManager', () => {
     const pool = new pg.Pool({ connectionString: inject('postgresConnectionUri') });
     const db = createDb(pool);
-    const { transactional, getExecutor } = createTransactionManager(db);
+    const { transactional, getExecutor, afterCommit } = createTransactionManager(db);
 
     async function insertItem(name: string): Promise<void> {
         await getExecutor().insertInto('propagation_items').values({ name }).execute();
@@ -354,6 +356,254 @@ describe('createTransactionManager', () => {
             ).rejects.toBeInstanceOf(TransactionNotAllowedError);
             expect(fn).not.toHaveBeenCalled();
             expect(await itemNames()).toEqual([]);
+        });
+    });
+
+    describe('onBegin', () => {
+        async function setTenant(trx: Transaction<Database>, tenant: string | undefined): Promise<void> {
+            await sql`select set_config('app.tenant', ${tenant ?? ''}, true)`.execute(trx);
+        }
+
+        async function currentTenant(executor: Kysely<Database>): Promise<string | null> {
+            const result = await sql<{
+                tenant: string | null;
+            }>`select current_setting('app.tenant', true) as tenant`.execute(executor);
+            return result.rows[0]?.tenant ?? null;
+        }
+
+        it('runs the manager default once with the opening boundary context, before the first query', async () => {
+            const contexts: (string | undefined)[] = [];
+            const manager = createTransactionManager(db, {
+                onBegin: async (trx, tenant: string | undefined) => {
+                    contexts.push(tenant);
+                    await setTenant(trx, tenant);
+                },
+            });
+
+            const tenants = await manager.transactional(
+                async () => {
+                    const first = await currentTenant(manager.getExecutor());
+                    await manager.transactional(() => Promise.resolve(), { context: 'tenant-b' });
+                    await manager.transactional(() => Promise.resolve(), {
+                        context: 'tenant-c',
+                        propagation: 'MANDATORY',
+                    });
+                    return first;
+                },
+                { context: 'tenant-a' },
+            );
+
+            expect(tenants).toBe('tenant-a');
+            expect(contexts).toEqual(['tenant-a']);
+        });
+
+        it('runs a boundary hook instead of the manager default', async () => {
+            const calls: string[] = [];
+            const manager = createTransactionManager(db, {
+                onBegin: (_trx, context: string | undefined) => {
+                    calls.push(`default ${String(context)}`);
+                },
+            });
+
+            await manager.transactional(() => Promise.resolve(), {
+                context: 'x',
+                onBegin: (_trx, context) => {
+                    calls.push(`boundary ${String(context)}`);
+                },
+            });
+
+            expect(calls).toEqual(['boundary x']);
+        });
+
+        it('runs again for a REQUIRES_NEW transaction with that boundary context', async () => {
+            const manager = createTransactionManager(db, { onBegin: setTenant });
+            const tenantNow = (): Promise<string | null> => currentTenant(manager.getExecutor());
+
+            const tenants = await manager.transactional(
+                async () => {
+                    const inner = await manager.transactional(tenantNow, {
+                        propagation: 'REQUIRES_NEW',
+                        context: 'inner',
+                    });
+                    return { outer: await tenantNow(), inner };
+                },
+                { context: 'outer' },
+            );
+
+            expect(tenants).toEqual({ outer: 'outer', inner: 'inner' });
+        });
+
+        it('rolls back without running the function and rejects with the hook error when the hook throws', async () => {
+            const error = new Error('hook');
+            const fn = vi.fn(() => insertItem('fn'));
+
+            await expect(
+                transactional(fn, {
+                    onBegin: async (trx) => {
+                        await trx.insertInto('propagation_items').values({ name: 'hook' }).execute();
+                        throw error;
+                    },
+                }),
+            ).rejects.toBe(error);
+
+            expect(fn).not.toHaveBeenCalled();
+            expect(await itemNames()).toEqual([]);
+        });
+    });
+
+    describe('afterCommit', () => {
+        it('runs after the caller resumes, in registration order, one at a time, outside any transaction', async () => {
+            const events: string[] = [];
+            let workExecutor: Kysely<Database> | undefined;
+            let finish: () => void = () => undefined;
+            const finished = new Promise<void>((resolve) => {
+                finish = resolve;
+            });
+
+            await transactional(async () => {
+                afterCommit(async () => {
+                    events.push('first started');
+                    await nextMacrotask();
+                    events.push('first finished');
+                });
+                await transactional(() => {
+                    afterCommit(() => {
+                        events.push('joined');
+                        workExecutor = getExecutor();
+                        finish();
+                    });
+                    return Promise.resolve();
+                });
+                events.push('inner returned');
+            });
+            events.push('caller resumed');
+            await finished;
+
+            expect(events).toEqual(['inner returned', 'caller resumed', 'first started', 'first finished', 'joined']);
+            expect(workExecutor).toBe(db);
+        });
+
+        it('runs REQUIRES_NEW work after the inner commit, outside the still-open outer transaction, even when it rolls back', async () => {
+            const ran: string[] = [];
+            const error = new Error('outer');
+            let innerWorkExecutor: Kysely<Database> | undefined;
+
+            await expect(
+                transactional(async () => {
+                    afterCommit(() => {
+                        ran.push('outer');
+                    });
+                    await transactional(
+                        () => {
+                            afterCommit(() => {
+                                ran.push('inner');
+                                innerWorkExecutor = getExecutor();
+                            });
+                            return Promise.resolve();
+                        },
+                        { propagation: 'REQUIRES_NEW' },
+                    );
+                    await nextMacrotask();
+                    throw error;
+                }),
+            ).rejects.toBe(error);
+            await nextMacrotask();
+
+            expect(ran).toEqual(['inner']);
+            expect(innerWorkExecutor).toBe(db);
+        });
+
+        it('does not run when the function throws', async () => {
+            const work = vi.fn();
+
+            await expect(
+                transactional(() => {
+                    afterCommit(work);
+                    return Promise.reject(new Error('boom'));
+                }),
+            ).rejects.toThrow('boom');
+            await nextMacrotask();
+
+            expect(work).not.toHaveBeenCalled();
+        });
+
+        it('does not run when the database rolls back at commit', async () => {
+            const work = vi.fn();
+
+            await expect(
+                transactional(async () => {
+                    afterCommit(work);
+                    await sql`select 1 / 0`.execute(getExecutor()).catch(() => undefined);
+                }),
+            ).rejects.toBeInstanceOf(AbortedTransactionError);
+            await nextMacrotask();
+
+            expect(work).not.toHaveBeenCalled();
+        });
+
+        it('sends an error to the manager handler, keeps the caller result, and runs later work', async () => {
+            const error = new Error('after commit');
+            const errors: unknown[] = [];
+            const ran: string[] = [];
+            const manager = createTransactionManager(db, {
+                onAfterCommitError: (e) => {
+                    errors.push(e);
+                },
+            });
+
+            const result = await manager.transactional(() => {
+                manager.afterCommit(() => {
+                    throw error;
+                });
+                manager.afterCommit(() => {
+                    ran.push('second');
+                });
+                return Promise.resolve('committed');
+            });
+            await nextMacrotask();
+
+            expect(result).toBe('committed');
+            expect(errors).toEqual([error]);
+            expect(ran).toEqual(['second']);
+        });
+
+        it('sends an error the async handler rejects with to console.error instead of an unhandled rejection', async () => {
+            const handlerError = new Error('handler down');
+            const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+            onTestFinished(() => {
+                consoleError.mockRestore();
+            });
+            const manager = createTransactionManager(db, { onAfterCommitError: () => Promise.reject(handlerError) });
+
+            await manager.transactional(() => {
+                manager.afterCommit(() => Promise.reject(new Error('after commit')));
+                return Promise.resolve();
+            });
+            await nextMacrotask();
+
+            expect(consoleError).toHaveBeenCalledWith(handlerError);
+        });
+
+        it('sends an error to console.error when the manager sets no handler', async () => {
+            const error = new Error('after commit');
+            const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+            onTestFinished(() => {
+                consoleError.mockRestore();
+            });
+
+            await transactional(() => {
+                afterCommit(() => Promise.reject(error));
+                return Promise.resolve();
+            });
+            await nextMacrotask();
+
+            expect(consoleError).toHaveBeenCalledWith(error);
+        });
+
+        it('throws when no transaction is open', () => {
+            expect(() => {
+                afterCommit(() => undefined);
+            }).toThrow(TransactionNotOpenError);
         });
     });
 
